@@ -28,6 +28,9 @@ _ids = [s.slide_id for s in Presentation(TEMPLATE).slides]
 ID_COUV, ID_CH_A, ID_CH_B = f"id:{_ids[0]}", f"id:{_ids[2]}", f"id:{_ids[4]}"
 OPS = [{"slide": f"id:{i}", "op": "supprimer"} for k, i in enumerate(_ids) if k not in (0, 2, 4)]
 
+IMG = os.path.join(deck_base.RACINE, "docs", "cadrage-ppt", "_img")
+PHOTOS = {"Contexte et demande": "chap_riverdelta_5_900x900.jpg", "Conviction OCTO": "chap_mountains_900x900.jpg",
+          "Démarche globale": "chap_canyon_900x900.jpg", "Démarche détaillée": "chap_forest_0_900x939.jpg"}
 CHAPITRES = ["Contexte et demande", "Conviction OCTO", "Démarche globale", "Démarche détaillée"]
 _n = [100]
 
@@ -94,6 +97,31 @@ def couverture(ctx, sl):
     ctx.ordre.append(sl)
 
 
+def photo(sl, fichier):
+    """Remplace l'image du cadre goutte natif (geometrie du cadre inchangee) par une photo recadree au carre."""
+    import io
+
+    from PIL import Image
+    from pptx.oxml.ns import qn
+    im = Image.open(fichier).convert("RGB")
+    w, h = im.size
+    m = min(w, h)
+    im = im.crop(((w - m) // 2, (h - m) // 2, (w - m) // 2 + m, (h - m) // 2 + m))
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=90)
+    b.seek(0)
+    pic = [s for s in sl.shapes if s.shape_type == 13][0]
+    blip = pic._element.xpath(".//a:blip")[0]
+    ancien = blip.get(qn("r:embed"))
+    _, rid = sl.part.get_or_add_image_part(b)
+    blip.set(qn("r:embed"), rid)
+    for sr in pic._element.xpath(".//a:srcRect"):
+        for k in list(sr.attrib):
+            del sr.attrib[k]
+    if ancien != rid:
+        sl.part.drop_rel(ancien)
+
+
 def intercalaire(ctx, modele, nom, num, copie=True):
     if copie:
         sl = ctx.copy(modele)
@@ -102,6 +130,7 @@ def intercalaire(ctx, modele, nom, num, copie=True):
     ph = {p.placeholder_format.idx: p for p in sl.placeholders}
     deck_draw.set_run(ph[0], nom)
     deck_draw.set_run(ph[1], num)
+    photo(sl, os.path.join(IMG, PHOTOS[nom]))
     ctx.ordre.append(sl)
 
 
@@ -166,7 +195,7 @@ def ctx_decisions(ctx):
 def ctx_frontieres(ctx):
     s = ctx.nouvelle("Huit cas frontières entre RUN et BUILD doivent devenir décidables par des règles explicites")
     rows = [
-        ["Anomalie ou évolution", "Corrige-t-on un écart au service convenu ou change-t-on la promesse ?", "Correctif d'un service existant : RUN ; nouvelle capacité métier : BUILD, sauf petits changements"],
+        ["Anomalie ou évolution", "Un écart au service convenu est-il corrigé, ou la promesse modifiée ?", "Correctif d'un service existant : RUN ; nouvelle capacité métier : BUILD, sauf petits changements"],
         ["Maintenance évolutive ou projet", "L'activité change-t-elle le périmètre, le risque ou la valeur ?", "Seuils de coût, complexité, dépendances et impacts définis collectivement"],
         ["Automatisation du RUN", "Qui finance et réalise ce qui réduit le travail récurrent ?", "Backlog de fiabilité dédié, capacité réservée, arbitrage selon valeur et risque"],
         ["Réduction de dette technique", "Maintenance ou investissement ?", "Classer selon objectif, criticité, récurrence, impact ; ne pas masquer la dette dans le RUN"],
@@ -279,7 +308,7 @@ def conv_args_a(ctx):
             "L'industrialisation commence avant la mise en production, pas après un incident."]
     blocs = [[("Conviction", conv[i]), ("Preuve à proposer", a[1]), ("Bénéfice pour RPG", a[2])] for i, a in enumerate(ARGS[:4])]
     colonnes_cartes(s, entetes, blocs, h=3.4, accent=0, size=8.5)
-    bandeau(s, Y0 + 3.4 + 0.1, "« La séparation RUN/BUILD n'est pas notre point de départ : c'est une conséquence d'une responsabilité de service enfin clarifiée. »", accent=True, size=10, h=0.45)
+    bandeau(s, Y0 + 3.4 + 0.2, "« La séparation RUN/BUILD n'est pas notre point de départ : c'est la conséquence d'une responsabilité de service clarifiée. »", accent=True, size=9.5, h=0.4)
 
 
 def conv_args_b(ctx):
@@ -343,7 +372,7 @@ def conv_grille(ctx):
         need = max(0.46, n * 8.5 * 1.2 * 1.15 / 72 + 0.14)
         bx = X0 + colw[0] + 0.1
         tb(s, bx, cy, 0.4, [f"{p} %"], size=8.5, gras=True, h=need, ancre="m")
-        pilule(s, bx + 0.42, cy + need / 2 - 0.09, 0.45 * p / 25, 0.18, "", fill=CYAN if i == 0 else GRIS2, ligne=None)
+        pilule(s, bx + 0.42, cy + need / 2 - 0.07, 0.5 * p / 25, 0.14, "", fill=CYAN if i == 0 else GRIS2, ligne=None)
         cy += need
     bandeau(s, b + 0.12, "Recommandation provisoire : instruire le scénario C comme hypothèse de transition, comparer sérieusement A et B comme modèles de référence ou d'aboutissement, sans présélectionner le gagnant. Préférence conditionnelle, à confirmer ou infirmer par les faits.", size=9)
 
@@ -393,7 +422,7 @@ def conv_ia(ctx):
         carte(s, cx, Y0, cw, h, kind=MSO_SHAPE.ROUND_2_SAME_RECTANGLE)
         s.shapes[-1].adjustments[0] = 0.08
         onglet(s, cx, Y0, cw, 0.5, t, fill=CYAN if i == 1 else NAVY, couleur=NAVY if i == 1 else BLANC, size=10)
-        tb(s, cx + 0.14, Y0 + 0.65, cw - 0.28, [{"t": p, "puce": True} for p in pts], size=9.5, apres=6, h=h - 0.75)
+        tb(s, cx + 0.14, Y0 + 0.68, cw - 0.28, [{"t": p, "puce": True} for p in pts], size=10, apres=8, h=h - 0.75)
     bandeau(s, Y0 + h + 0.15, "Ne pas promettre que l'IA remplace la collecte, la validation humaine ou la compréhension de la culture France/Belgique.", size=9.5)
 
 
@@ -627,7 +656,7 @@ def det_phase(ctx, i):
     carte(s, cx, Y0, cw, 3.2, kind=MSO_SHAPE.ROUND_2_SAME_RECTANGLE)
     s.shapes[-1].adjustments[0] = 0.06
     sz = 9.5
-    for cand in (12, 11.5, 11, 10.5, 10, 9.5):
+    for cand in (13, 12.5, 12, 11.5, 11, 10.5, 10, 9.5):
         need = sum(len(lignes(t_, cand, False, cw - 0.4 - 0.14)) * cand * 1.2 * 1.15 / 72 + 0.09 for t_ in travaux) + 0.35
         if need <= 2.95:
             sz = cand
@@ -822,7 +851,7 @@ def det_capacite(ctx):
         s.shapes[-1].adjustments[1] = 0
         goutte(s, cx + 0.12, Y0 + 0.12, 0.32, str(i + 1), size=9, fill=NAVY)
         tb(s, cx + 0.52, Y0 + 0.1, cw - 0.62, [t], size=9.5, gras=True, h=0.36, ancre="m", lsp=1.0)
-        tb(s, cx + 0.14, Y0 + 0.6, cw - 0.28, [d], size=8.5, h=1.1)
+        tb(s, cx + 0.14, Y0 + 0.62, cw - 0.28, [d], size=9.5, h=1.1)
     y = Y0 + 1.85
     tb(s, X0, y, W, [{"t": "Formule de départ", "gras": True, "size": 10.5}], h=0.25)
     F = [("Capacité nette", ["capacité théorique disponible", "− absences et indisponibilités", "− charges transverses non imputables aux services"]),
@@ -834,7 +863,7 @@ def det_capacite(ctx):
         s.shapes[-1].adjustments[0] = 0.1
         s.shapes[-1].adjustments[1] = 0
         coul = BLANC if i == 1 else NAVY
-        tb(s, cx + 0.2, y + 0.32, fw - 0.4, [{"t": n + " =", "gras": True, "size": 10, "couleur": coul, "apres": 3}] + [{"t": l, "couleur": coul} for l in ls], size=9, apres=1, h=1.3, ancre="m")
+        tb(s, cx + 0.2, y + 0.32, fw - 0.4, [{"t": n + " =", "gras": True, "size": 10.5, "couleur": coul, "apres": 4}] + [{"t": l, "couleur": coul} for l in ls], size=10, apres=2, h=1.3, ancre="m")
     tb(s, X0, y + 1.7, W, [{"runs": [("Réserve pour imprévus : ", {"gras": True}), ("estimée sur les variations historiques et le niveau de service, jamais fixée à un pourcentage standard ; si les données sont incomplètes, fournir un intervalle et ses hypothèses.", {})]}], size=8.5, couleur=MUTED, h=0.4)
 
 
@@ -872,7 +901,7 @@ def det_scorecard(ctx):
          ("Économie", ["Coût opérationnel par service ou par famille"])]
     gap = 0.12
     cw = (W - 3 * gap) / 4
-    ch = 1.5
+    ch = 1.58
     for i, (n, ind) in enumerate(F + [(None, None)]):
         cx = X0 + (i % 4) * (cw + gap)
         cy = Y0 + (i // 4) * (ch + gap)
@@ -885,7 +914,7 @@ def det_scorecard(ctx):
         carte(s, cx, cy, cw, ch, kind=MSO_SHAPE.ROUND_2_DIAG_RECTANGLE)
         s.shapes[-1].adjustments[0] = 0.1
         s.shapes[-1].adjustments[1] = 0
-        tb(s, cx + 0.14, cy + 0.1, cw - 0.28, [{"t": n, "gras": True, "size": 10.5, "apres": 4}] + [{"t": t, "puce": True} for t in ind], size=9, apres=3, h=ch - 0.15)
+        tb(s, cx + 0.14, cy + 0.1, cw - 0.28, [{"t": n, "gras": True, "size": 10.5, "apres": 4}] + [{"t": t, "puce": True} for t in ind], size=9.5, apres=3, h=ch - 0.15)
     y = Y0 + 2 * ch + gap + 0.1
     bandeau(s, y, "Précautions : les SLO se négocient avec les métiers ; un MTTR qui baisse pendant que les récurrences augmentent ne prouve rien ; un transfert « terminé » n'est pas une réussite s'il réintroduit une dépendance cachée à l'équipe d'origine.", size=9)
 
