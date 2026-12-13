@@ -16,6 +16,8 @@ rendrait les renvois faux en silence (test dédié).
 
 ## Commandes
 
+sonar : voir sonar-project.properties
+
 - Régénérer le deck : `python generate_deck.py` depuis `docs/cadrage-ppt/`.
 - Après toute modif du générateur : `python test_generate_deck.py` **en plus** du
   rendu réel relu à l'œil — le test valide le cadrage géométrique, pas la qualité
