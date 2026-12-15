@@ -102,7 +102,10 @@ journal mesure (`bras`, `topologie`, `tache_id`, ci-dessous).
 ## Mode gravitationnel (lot G1, désactivé par défaut)
 
 Arbitré le 2026-10-23 (GMAH 3). **Off par défaut** : tant qu'il est off, `classer()`
-rend l'ordre d'entrée inchangé. Activation verrouillée par un arbitrage tracé (aucun préfixe
+rend l'ordre d'entrée inchangé. Story 14.18 : `log_run` appelle `classer()` **en ombre seulement**
+(mode vérifié actif uniquement) et écrit le résultat dans `trace_decision.classement_ombre` (réservé à ce chemin automatique : un `--trace-decision` manuel qui le porte est refusé) ; `classer()` y reçoit un contexte **vide** (`{}`) et une copie profonde des candidats, donc le classement d'ombre ignore tout contexte réel de la demande ; il
+n'est **jamais décisif** (ni le choix effectif ni le reste de la ligne ne changent ; toute panne =
+avertissement non bloquant, champ absent). Activation verrouillée par un arbitrage tracé (aucun préfixe
 de demande n'active le mode ; `gravite.py` est hub uniquement, non exporté) ; **repli manuel** (la voie normale est la phrase `ADOPTE GMAH`, voir « Activation en une phrase » plus bas) : `py .claude/orchestration/gravite.py on --arbitrage <clé>`
 avec la clé de contenu `<date>|<cible>|<12 premiers hex du sha256 de la décision>` d'une
 entrée d'`arbitrages.json` de cible `hub:gmah` dont la décision a la forme canonique
@@ -157,6 +160,9 @@ jour UTC (sinon rien n'est écrit), écrit l'arbitrage `hub:gmah` daté par `log
 (idempotent le même jour), émet le jeton, puis lance `gravite.on` en processus : toutes les
 vérifications du verrou tournent (arbitrage, jeton, état signé, empreinte de clé). Si le verrou
 refuse, le jeton est consommé. Échec d'une étape : le prompt passe, le mode reste ÉTEINT.
+**Confirmation visible (2026-11-01)** : le hook affiche une ligne `[gmah] … ACTIF (plafond_bras=N)`,
+`… DEJA actif …` ou `… NON active (<raison>)`, lue sur `gravite.etat_verifie()`. Ne jamais conclure
+« aucun hook n'a traité la phrase » sans cette ligne ni `gravite.py status`.
 **Sécurité, sans excès** : la phrase tapée n'est la preuve humaine que pour le client interactif.
 Un agent disposant d'un Bash sans restriction sous le même compte peut encore lancer
 `claude -p "ADOPTE GMAH"` ou le script (capacité qui existait avant la 14.10 : il pouvait déjà
@@ -239,8 +245,17 @@ préconditions, et cette activation ne les déclare pas remplis.
 
 Valeurs que `log_run.py` accepte (lues dans le code, pas devinées) :
 
-- `topologie` : `agent-seul` pour le classique, `fan-out` pour le comité (`TOPOLOGIES`, l. 448) ;
-  il n'existe pas de valeur `comite`, en ajouter une est une demande séparée.
+- `topologie` : vocabulaire **fermé** `agent-seul | fan-out | salle | workflow | cascade`
+  (`TOPOLOGIES`). **Classique = `agent-seul`**, **comité = `fan-out`** ; il n'y a pas de valeur
+  `classique` ni `comite` (`comite` est une valeur de `mode_salle`, pas de `topologie`).
+  Sur le hub (`journal_strict: true` dans `.claude/orchestration/config.json`, stories
+  19.1/19.2, arbitrage D11), un append sans `topologie` est **refusé** avec la liste des valeurs
+  admises ; `--lot` y est soumis lui aussi (arbitrage du 2026-11-16, D11 levé), `--solde`
+  non. Une cible de la flotte reste éteinte par défaut.
+- `isolation` : champ optionnel, vocabulaire **fermé** `aucune | worktree` (`ISOLATIONS`).
+  **Worktree = `isolation: worktree`**, combinable avec n'importe quelle topologie.
+- `tokens` / `duree_s` : tirés de la jointure `usage.jsonl` ; introuvables, ils s'écrivent
+  `null` avec `cout_couverture: inconnu` et un avertissement nommant la cause (jamais un refus).
 - `bras` : vocabulaire **fermé** `temoin | variante | topologie-reduite` (l. 449). Une valeur
   comme `comite` ou `A` est **refusée**. Pour comparer les deux modes sur une même tâche,
   journaliser deux runs de même `tache_id` : le classique en `temoin`, le comité en
@@ -273,7 +288,7 @@ appris. Le mot « comité » décrit donc ce qui est fait ; « neuronal » reste
 déclencheur (`neuronal :`) et les anciennes valeurs de journal (`neuronale`, `neuronale-augmentee`)
 restent acceptées comme alias.
 
-## Texte intégral déplacé de SKILL.md § 1 ter (story 15.17)
+## Proposition du mode (texte intégral de SKILL.md § 1 ter, story 15.17)
 
 À l'étape 1, l'orchestrateur **propose le mode en une ligne avec sa raison** : comité pour
 diagnostiquer un finding ouvert, établir qu'un correctif est « déjà fait », auditer, trier des

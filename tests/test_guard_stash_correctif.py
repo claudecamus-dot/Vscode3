@@ -12,6 +12,8 @@
 Hooks tested like production: payload JSON on stdin of a real interpreter.
 """
 
+import contextlib
+import importlib.util
 import json
 import os
 import subprocess
@@ -392,36 +394,58 @@ def _sha_stash(depot):
 
 def test_temoin_concurrence_douze_appels_paralleles(banc):
     """3a: 12 parallel PreToolUse with distinct tool_use_id, then a stash, then 12
-    parallel PostToolUse: every Post must report (a lost state entry = silent Post)."""
-    depot, env, _, _ = banc
+    parallel PostToolUse: every Post must report (a lost state entry = silent Post).
+
+    Lot s-temoinstash (2026-11-27): the interpreters are spawned IN PARALLEL. Spawned one
+    after the other on a loaded machine (25.9 s for 12, measured), the first ones waited
+    more than the hook's 15 s stdin bound before the joint release and left fail-open,
+    silent: the red measured spawn latency, not the witness. The shared per-agent chain
+    file must also leave no orphan temp file and stay readable JSON."""
+    depot, env, _, etat = banc
     n = 12
 
     def _lancer(evt):
-        procs = []
-        for _ in range(n):
-            p = subprocess.Popen([sys.executable, TEMOIN], stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
-            procs.append(p)
-        # every interpreter started, then all payloads released together; communicate()
-        # (one thread each) tolerates the EINVAL a Windows pipe raises on a raw write
+        # each thread spawns its interpreter; the barrier waits for all of them, pauses
+        # 1.5 s (every interpreter reaches its stdin read), then releases all payloads
+        # together; communicate() tolerates the EINVAL a Windows pipe raises on a raw write.
+        # A thread's exception is RECORDED (fix pass F3): left in the thread it kept
+        # sorties[i] == "", the very value the Pre phase expects, so a failed launch or a
+        # broken barrier passed the Pre phase empty. A failure aborts the barrier (the
+        # others stop waiting) and kills its interpreter.
         sorties = [""] * n
-        barriere = threading.Barrier(n)
+        erreurs = []
+        barriere = threading.Barrier(n, action=lambda: time.sleep(1.5), timeout=120)
 
         def _un(i):
-            barriere.wait()
-            out, _ = procs[i].communicate(
-                json.dumps(_evt(evt, depot, tid=f"toolu_c{i}")).encode(), timeout=120)
-            sorties[i] = out.decode("utf-8", "replace")
+            p = None
+            try:
+                p = subprocess.Popen([sys.executable, TEMOIN], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+                barriere.wait()
+                out, _ = p.communicate(
+                    json.dumps(_evt(evt, depot, tid=f"toolu_c{i}")).encode(), timeout=120)
+                sorties[i] = out.decode("utf-8", "replace")
+            except BaseException as exc:  # noqa: BLE001 - recorded, asserted empty after join
+                erreurs.append(f"{evt} #{i}: {exc!r}")
+                barriere.abort()
+                if p is not None:
+                    with contextlib.suppress(Exception):
+                        p.kill()
+                        p.communicate(timeout=30)
 
-        time.sleep(1.5)
         fils = [threading.Thread(target=_un, args=(i,)) for i in range(n)]
         for f in fils:
             f.start()
         for f in fils:
             f.join(180)
+        assert not [f for f in fils if f.is_alive()], "a launcher thread is still running"
+        assert erreurs == [], erreurs
         return sorties
 
     assert all(s == "" for s in _lancer("PreToolUse"))
+    orphelins = sorted(f.name for f in etat.iterdir() if f.name.endswith(".tmp"))
+    assert orphelins == [], orphelins
+    json.loads((etat / "ag_agent-test.json").read_text(encoding="utf-8"))
     _stasher(depot)
     sorties = _lancer("PostToolUse")
     signales = sum(1 for s in sorties if "refs/stash" in s)
@@ -479,11 +503,17 @@ def test_temoin_remise_videe_par_drop(banc):
     assert ligne["apres"]["ref"] is None
 
 
+def _etats_par_appel(etat):
+    """Per-tool_use_id state files (the per-agent chain files `ag_*.json` are story 23.7)."""
+    return [f for f in etat.iterdir() if not f.name.startswith("ag_")]
+
+
 def test_temoin_etat_corrompu_silencieux(banc):
     depot, env, journal, etat = banc
     _temoin(_evt("PreToolUse", depot), env)
-    fichiers = list(etat.iterdir())
+    fichiers = _etats_par_appel(etat)
     assert len(fichiers) == 1
+    assert list(etat.glob("ag_*.json"))
     fichiers[0].write_text("{pas du json", encoding="utf-8")
     _stasher(depot)
     assert _temoin(_evt("PostToolUse", depot), env) == ""
@@ -494,16 +524,91 @@ def test_temoin_post_supprime_son_fichier(banc):
     depot, env, _, etat = banc
     _temoin(_evt("PreToolUse", depot, tid="toolu_x"), env)
     _temoin(_evt("PreToolUse", depot, tid="toolu_y"), env)
-    assert len(list(etat.iterdir())) == 2
+    assert len(_etats_par_appel(etat)) == 2
+    assert list(etat.glob("ag_*.json"))
     _temoin(_evt("PostToolUse", depot, tid="toolu_x"), env)
-    assert len(list(etat.iterdir())) == 1
+    assert len(_etats_par_appel(etat)) == 1
+
+
+def test_temoin_elague_un_tmp_orphelin_perime(banc):
+    """Lot s-temoinstash: a temp file left by a killed writer is pruned past TTL_S; a
+    fresh one (a writer in flight) is kept."""
+    depot, env, _, etat = banc
+    etat.mkdir()
+    vieux = etat / "ag_x.json.111.tmp"
+    frais = etat / "ag_x.json.222.tmp"
+    for f in (vieux, frais):
+        f.write_text("{}", encoding="utf-8")
+    passe = time.time() - 3 * 3600
+    os.utime(vieux, (passe, passe))
+    _temoin(_evt("PreToolUse", depot, tid="toolu_e"), env)
+    assert not vieux.exists()
+    assert frais.exists()
+
+
+@pytest.fixture
+def module_temoin():
+    """The hook loaded in-process under a private name, without writing bytecode beside
+    the hook (sys.dont_write_bytecode) and with sys.path restored (the hook inserts its
+    own directory to import _stdin_borne)."""
+    chemin_avant, octets_avant = list(sys.path), sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("temoin_stash_fix_f1", TEMOIN)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = octets_avant
+        sys.path[:] = chemin_avant
+    return mod
+
+
+def _replace_qui_echoue(mod, monkeypatch, echecs):
+    """os.replace as the hook sees it raises PermissionError `echecs` times, then defers
+    to the real one; returns the call counter."""
+    vrai = mod.os.replace
+    appels = []
+
+    def _faux(src, dst):
+        appels.append(dst)
+        if len(appels) <= echecs:
+            raise PermissionError(13, "sharing violation (test)", dst)
+        return vrai(src, dst)
+
+    monkeypatch.setattr(mod.os, "replace", _faux)
+    monkeypatch.setattr(mod, "PAUSE_REMPLACEMENT_S", 0)
+    return appels
+
+
+def test_ecrire_etat_reessaie_apres_trois_permission_error(module_temoin, monkeypatch, tmp_path):
+    """Fix pass F1: the bounded retry is pinned without a process burst -- three
+    PermissionError then success: content written, no temp file left."""
+    cible = tmp_path / "ag_x.json"
+    appels = _replace_qui_echoue(module_temoin, monkeypatch, 3)
+    module_temoin._ecrire_etat(str(cible), {"ts": 1, "depots": {}})
+    assert len(appels) == 4
+    assert json.loads(cible.read_text(encoding="utf-8")) == {"ts": 1, "depots": {}}
+    assert [f.name for f in tmp_path.iterdir()] == ["ag_x.json"]
+
+
+def test_ecrire_etat_budget_epuise_propage_sans_tmp(module_temoin, monkeypatch, tmp_path):
+    """Fix pass F1: replace refused at every try -- the documented contract is that the
+    last PermissionError propagates (the chain caller suppresses it) and the temp file
+    never outlives the failed write; the target is not created."""
+    cible = tmp_path / "ag_x.json"
+    appels = _replace_qui_echoue(module_temoin, monkeypatch, 10**6)
+    with pytest.raises(PermissionError):
+        module_temoin._ecrire_etat(str(cible), {"ts": 1})
+    assert len(appels) == module_temoin.ESSAIS_REMPLACEMENT
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_temoin_tid_hostile_reste_dans_le_dossier(banc, tmp_path):
     depot, env, _, etat = banc
     _temoin(_evt("PreToolUse", depot, tid="../../evade"), env)
     assert not (tmp_path / "evade.json").exists()
-    assert len(list(etat.iterdir())) == 1
+    assert len(_etats_par_appel(etat)) == 1
+    assert list(etat.glob("ag_*.json"))
 
 
 def test_temoin_etat_par_defaut_sous_le_temp_utilisateur(banc, tmp_path):
@@ -517,24 +622,41 @@ def test_temoin_etat_par_defaut_sous_le_temp_utilisateur(banc, tmp_path):
     assert (temp / "claude-temoin-stash" / "toolu_def.json").is_file()
 
 
+FACTEUR_DEMARRAGE = 1.3      # user decision 2026-11-27, option B
+MARGE_DEMARRAGE_S = 0.3
+
+
 def test_temoin_principal_demarrage_a_froid(banc):
-    """5: PostToolUse main-session path = immediate exit; median cold start quoted
-    against an empty interpreter (printed, loosely bounded: the machine is loaded)."""
+    """5: PostToolUse main-session path = immediate exit; cold start compared with an
+    empty interpreter (loosely bounded: the machine is loaded).
+
+    Fix pass F4 (2026-11-27): the two sides were measured one block after the other (9
+    empty, then 9 witness, medians), so a load burst during the second block alone made
+    it red (1252 vs 589 ms, 2117 vs 589, and 1879 vs 1284 on the base). The runs are now
+    INTERLEAVED in pairs (order alternated) and the MINIMUM of each side is compared:
+    load only ever adds time, and it hits both sides alike.
+
+    User decision 2026-11-27 (option B): the fixed 0.5 s margin is replaced by a
+    PROPORTIONAL one, min witness <= 1.3 x min empty + 0.3 s -- under sustained CPU
+    contention the witness's extra start-up work grows with the load (one fix-pass run:
+    min 622 ms empty vs 1666 ms witness, red under the fixed margin)."""
     depot, env, _, _ = banc
     brut = json.dumps(_evt("PostToolUse", depot, sous_agent=False))
+    cotes = {"vide": ([sys.executable, "-c", "pass"], ""), "temoin": ([sys.executable, TEMOIN], brut)}
+    durees = {"vide": [], "temoin": []}
 
-    def _mediane(argv, entree):
-        d = []
-        for _ in range(9):
-            t0 = time.perf_counter()
-            subprocess.run(argv, input=entree, capture_output=True, text=True, env=env,
-                           timeout=60)
-            d.append(time.perf_counter() - t0)
-        d.sort()
-        return d[len(d) // 2]
+    def _mesurer(cote):
+        argv, entree = cotes[cote]
+        t0 = time.perf_counter()
+        subprocess.run(argv, input=entree, capture_output=True, text=True, env=env, timeout=60)
+        durees[cote].append(time.perf_counter() - t0)
 
-    vide = _mediane([sys.executable, "-c", "pass"], "")
-    temoin = _mediane([sys.executable, TEMOIN], brut)
-    print(f"cold start median: empty interpreter {vide * 1000:.0f} ms, "
-          f"witness main-session Post {temoin * 1000:.0f} ms")
-    assert temoin < vide + 0.5
+    for k in range(5):
+        for cote in (("vide", "temoin") if k % 2 == 0 else ("temoin", "vide")):
+            _mesurer(cote)
+    vide, temoin = min(durees["vide"]), min(durees["temoin"])
+    med = {c: sorted(d)[len(d) // 2] for c, d in durees.items()}
+    print(f"cold start over 5 interleaved pairs: min empty interpreter {vide * 1000:.0f} ms, "
+          f"min witness main-session Post {temoin * 1000:.0f} ms (medians "
+          f"{med['vide'] * 1000:.0f} / {med['temoin'] * 1000:.0f} ms)")
+    assert temoin <= FACTEUR_DEMARRAGE * vide + MARGE_DEMARRAGE_S

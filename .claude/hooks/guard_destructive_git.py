@@ -32,7 +32,8 @@ Bloque trois familles de commandes :
    couteux depuis ce lot). Ce qui PASSE encore : un
    script FICHIER qui calcule le mot (`py s.py` avec `'st'+'ash'`), ou une
    chaine d'interpreteur sans le mot `stash` en clair -- seulement DETECTE apres
-   coup par `temoin_stash_sous_agent.py` (PostToolUse, refs/stash compare) ;
+   coup par `temoin_stash_sous_agent.py` (PreToolUse, `settings.json` : le dispatcher le
+   charge ; l'entree PostToolUse est retiree depuis la story 23.7 ; refs/stash compare) ;
 3. la LECTURE des chemins proteges (`.env`, `secrets/**`,
    `config/credentials.json`) — miroir des deny rules `Read(...)` de
    `.claude/settings.json`, qui ne couvrent QUE l'outil `Read` : cote shell,
@@ -75,6 +76,45 @@ jamais existe dans la ligne de commande -- detection apres coup, pas un refus ;
 `refs/stash` n'est PAS installe : aucune variable d'environnement mesuree ne
 distingue un shell de sous-agent de celui de la session principale.
 
+STORY 28.57 (2026-12-09), TROUS DE FORME ET OBFUSCATION. Classe 1, ecritures courantes
+d'une commande interdite, desormais refusees : chemin complet entre guillemets passe a `&`
+(la charge utile du wrapper est relue en JETONS, pas en texte rejoint) ou non guillemete
+(`C:\Git\cmd\git.exe`, relu sans manger les antislashs), accent grave PowerShell (`g`it`,
+seconde passe sans accent grave), prefixe d'option `-e`/`-en`/`-enc`.. de `-EncodedCommand`
+et prefixes de `-Command`, caret de `cmd` (`g^it`), heredoc passe a un shell (`bash <<'EOF'`,
+`cat <<EOF | sh` : le corps est un script, il est analyse ; un heredoc de `git commit -F -`
+ou de `cat` reste de la donnee), expansion vide (`g$@it`, `g$()it`), joker de chemin
+(`/usr/bin/g?t`, et `cat .en?` / `Get-Content .en*` pour un chemin protege). Classe 2,
+arbitrage utilisateur du 2026-11-30 (« reco a ») : REFUS DE PRINCIPE de trois motifs
+porteurs -- (1) `iex` / `Invoke-Expression` sur une expression NON litterale (variable,
+concatenation, sous-expression, tube `... | iex`) ; (2) `base64 -d | sh` (et bash, iex...) ;
+(3) `-EncodedCommand` et ses prefixes sans charge litterale (variable, absente) ; une charge
+base64 litterale est decodee puis jugee sur son contenu, une charge qui n'est pas du base64
+ne peut pas s'executer et reste laissee passer. LIMITE DOCUMENTEE (option b, meme decision) :
+les simples concatenations de variables (`a=g; b=it; $a$b push --force`, `$x = 'gi' + 't';
+& $x push --force`) PASSENT : le nom de la commande n'existe pas dans le texte, aucune
+analyse lexicale ne le recompose. Verrouille `allow` par
+`tests/test_gardes_trous_s2857.py` (B06, P06) : un changement de comportement doit se voir
+et se re-arbitrer. QUATRE FORMES DE PLUS, MEME LIMITE (arbitrage utilisateur du 2026-12-11,
+option A : motifs lexicaux detectables refuses, limite documentee pour le reste) :
+P03 `& (gcm g?t) push --force`, P04 `& ("gi"+"t") push --force`, P15 `gc ("." + "env")`,
+B10 `py -c` qui assemble la commande (`subprocess.run(['g'+'it','push',...])`).
+Meme famille que les concatenations de variables : le nom de la commande (ou du chemin
+protege) est calcule a l'execution, par une expression entre parentheses, une resolution `gcm`
+a joker ou une chaine d'interpreteur qui assemble le mot ; il n'existe pas dans le texte
+analyse, et ces formes n'ont pas de motif porteur stable comme `iex`, `base64 -d | sh` ou
+`-EncodedCommand` (taux de faux positifs d'un refus de principe : non mesure). Elles PASSENT,
+verrouillees `allow` par `tests/test_gardes_trous_s2857.py` (P03, P04, P15, B10, au dispatcher
+et a la garde) : un durcissement qui en refuserait une doit se voir et se re-arbitrer, jamais
+se faire en silence. Mesure du 2026-12-13 : par la voie rapide du dispatcher, P04, P15 et B10
+ne chargent meme pas cette garde (aucun jeton de `DECLENCHEURS` dans le texte lu), P03 la charge
+par son joker `g?t` ; refuser l'une d'elles demanderait donc un motif dans la garde ET un
+declencheur (AC28.57.4). Meme texte dans `docs/adr/0018-limite-garde-lexicale-formes-calculees.md`.
+La limite ne couvre que ces 4 formes classees (P04, P15, P03, B10). TROUS OUVERTS, NON CLASSES :
+des formes litterales qui passent deja (bloc de script avec `&`, `Invoke-Command`,
+`Start-Process`, blocs `if/then/fi` et `{ }`, lecture litterale de `.env` entre parentheses) ;
+ni verrouilles ni arbitres, ils ne se rangent pas ici sans classification propre.
+
 CE QUI TIENT, mesure le meme jour et a conserver : `cmd /c`, `sh -c`, prefixe de
 variable d'environnement, chemin absolu, enchainement `;` / `&&` / retour a la
 ligne, espaces multiples, casse, et `git -C ../VSCode2 reset --hard` (une cible
@@ -100,6 +140,7 @@ deja les `VAR=value` de tete, la ou la version regex precedente
    `_MAX_DEPTH`.
 """
 import base64
+import fnmatch
 import json
 import os
 import re
@@ -123,6 +164,29 @@ def _contexte_sous_agent(data: dict) -> bool:
 _HEREDOC_START = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
 
 
+# Story 28.57 (B18): a heredoc whose reader is a SHELL (`bash <<'EOF'`, `cat <<EOF | sh`) is a
+# script, not data: its body is kept and analysed line by line. Any other reader (`git commit
+# -F - <<'EOF'`, `cat <<EOF`) still gets its body stripped, which keeps a commit message that
+# DESCRIBES a forbidden command from being refused.
+_LECTEURS_SHELL = frozenset({"sh", "bash", "zsh", "dash", "ksh", "powershell", "pwsh"})
+_LECTEUR_EN_TUBE = re.compile(
+    r"\|\s*(?:sudo\s+)?(?:\S*[/\\])?(?:sh|bash|zsh|dash|ksh|powershell|pwsh)(?:\.exe)?(?![\w.-])",
+    re.IGNORECASE)
+
+
+def _heredoc_execute(cmd: str, m) -> bool:
+    debut = max(cmd.rfind(c, 0, m.start()) for c in "\n;|&(") + 1
+    mots = cmd[debut:m.start()].split()
+    k = 0
+    while k < len(mots) and (re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", mots[k])
+                             or mots[k].lower() in ("sudo", "env", "exec", "command", "nohup")):
+        k += 1
+    if k < len(mots) and _nom_binaire(mots[k].strip("'\"")) in _LECTEURS_SHELL:
+        return True
+    fin = cmd.find("\n", m.end())
+    return bool(_LECTEUR_EN_TUBE.search(cmd[m.end(): len(cmd) if fin == -1 else fin]))
+
+
 def _strip_heredocs(cmd: str) -> str:
     out = []
     i = 0
@@ -130,6 +194,9 @@ def _strip_heredocs(cmd: str) -> str:
         if m.start() < i:
             continue  # inside a heredoc body we already stripped
         out.append(cmd[i:m.end()])
+        if _heredoc_execute(cmd, m):
+            i = m.end()   # body kept: it is a script, not data (story 28.57, B18)
+            continue
         delim = m.group(2)
         nl = cmd.find("\n", m.end())
         if nl == -1:
@@ -217,6 +284,23 @@ _WRAPPERS = frozenset({
 })
 
 
+_GLOB = re.compile(r"[?*\[]")
+_NOMS_GIT = ("git", "git.exe", "git.cmd", "git.bat", "git.ps1")
+
+
+def _joker_vaut(motif: str, cibles, litteraux_min: int) -> bool:
+    """True when the shell glob `motif` can expand to one of `cibles` (story 28.57). Bash
+    rules: a leading `*`, `?` or `[` never matches a leading dot, so a dotfile is designated
+    only by a pattern that starts with the dot; `litteraux_min` literal characters at least
+    (the pattern with its wildcards removed), so that `*` or `s*` designate nothing."""
+    if not _GLOB.search(motif):
+        return False
+    if len(re.sub(r"\[[^\]]*\]|[?*]", "", motif)) < litteraux_min:
+        return False
+    return any(fnmatch.fnmatchcase(c, motif) for c in cibles
+               if motif.startswith(".") or not c.startswith("."))
+
+
 def _nom_binaire(tok: str) -> str:
     """Nom du binaire invoque : `git`, `git.exe`, `/usr/bin/git` ou un chemin Windows
     absolu -> `git`. Le test litteral `lower[start] != "git"` exigeait le mot nu et
@@ -230,6 +314,10 @@ def _nom_binaire(tok: str) -> str:
     `/` avant le basename pour ne pas dependre du `os.path` de la plateforme."""
     nom = tok.replace("\\", "/").rstrip("/")
     nom = nom.rsplit("/", 1)[-1].lower()
+    # Story 28.57 (B15): `/usr/bin/g?t` expands to /usr/bin/git. A basename GLOB that can
+    # designate git is read as git (never `*` alone: at least one literal character).
+    if _GLOB.search(nom) and _joker_vaut(nom, _NOMS_GIT, 1):
+        return "git"
     for ext in (".exe", ".cmd", ".bat", ".ps1"):
         if nom.endswith(ext):
             return nom[: -len(ext)]
@@ -255,6 +343,19 @@ _RUNNER_FLAGS = frozenset({"-c", "-command", "/c", "/k"})
 _ENCODED_FLAGS = frozenset({"-encodedcommand", "-enc", "-ec"})
 
 
+def _flag_encode(al: str) -> bool:
+    """`-EncodedCommand` or any prefix PowerShell accepts for it (`-e`, `-en`, `-enc`,
+    `-enco`... story 28.57, P09), plus its alias `-ec`. `al` is lower-cased."""
+    return al in _ENCODED_FLAGS or (len(al) >= 2 and "-encodedcommand".startswith(al))
+
+
+def _flag_commande(al: str, tete: str) -> bool:
+    """`-Command` and, for PowerShell, its prefixes (`-co`, `-com`... : same family as P09)."""
+    if al in _RUNNER_FLAGS:
+        return True
+    return tete in ("powershell", "pwsh") and len(al) >= 3 and "-command".startswith(al)
+
+
 def _commande_interne(tete: str, args: list):
     """La commande reellement executee par une indirection, ou None."""
     if tete in _INDIRECTION:
@@ -263,13 +364,15 @@ def _commande_interne(tete: str, args: list):
         return None
     for i, a in enumerate(args):
         al = a.lower()
-        if tete in ("powershell", "pwsh") and al in _ENCODED_FLAGS and i + 1 < len(args):
+        if tete in ("powershell", "pwsh") and _flag_encode(al) and i + 1 < len(args):
             try:
                 return base64.b64decode(args[i + 1]).decode("utf-16-le", "replace")
             except Exception:
                 return None   # pas du base64 valide : on ne devine pas
-        if al in _RUNNER_FLAGS and i + 1 < len(args):
-            return " ".join(args[i + 1 :])
+        if _flag_commande(al, tete) and i + 1 < len(args):
+            interne = " ".join(args[i + 1 :])
+            # cmd.exe: `^` escapes the next character, so `g^it` runs `git` (P16)
+            return interne.replace("^", "") if tete == "cmd" else interne
     return None
 
 
@@ -282,8 +385,37 @@ def _commande_interne(tete: str, args: list):
 # aucune resistance cote shell.
 _READERS = frozenset({"cat", "type", "more", "less", "head", "tail", "nl", "od", "xxd",
                       "strings", "get-content", "gc", "select-string", "sls", "findstr",
-                      "grep", "rg", "copy", "cp", "move", "mv", "curl", "wget"})
+                      "grep", "rg", "copy", "cp", "curl", "wget"})
 _INTERPRETERS = frozenset({"python", "python3", "py", "node", "perl", "ruby", "deno"})
+
+
+def _joker_chemin_protege(parts: list) -> bool:
+    # Story 28.57 (B20, P14): `cat .en?`, `Get-Content .en*`, `cat secre?s/x` -- the shell
+    # expands the pattern to the protected name. Wildcards only; see _joker_vaut.
+    if _joker_vaut(parts[-1], (".env",), 2):
+        return True
+    if any(_joker_vaut(seg, ("secrets",), 3) for seg in parts):
+        return True
+    return len(parts) >= 2 and parts[-2] == "config" and _joker_vaut(
+        parts[-1], ("credentials.json",), 3)
+
+
+# Sibling templates carry no value (like `.env.example`), and `.env.<x>.<code ext>` is a
+# source/doc file (`src/.env.py`, `.env.d.ts`, `docs/.env.md`), not a dotenv file.
+_ENV_GABARITS = frozenset({".env.example", ".env.sample", ".env.template", ".env.dist",
+                           ".env.defaults"})
+_ENV_EXT_CODE = (".py", ".md", ".ts", ".js", ".tsx", ".jsx", ".rst")
+
+_ENV_SENSIBLES = (".env.local", ".env.production", ".env.development", ".env.test",
+                  ".env.staging", ".env.prod", ".env.dev")
+
+
+def _glob_vers_exemple(base: str) -> bool:
+    """`cat .env.exa*` designates the template only: a glob that matches `.env.example` and
+    none of the usual secret variants stays free (existing contract, probe-set approximation;
+    `.env.*` matches `.env.local` and is refused)."""
+    return bool(_GLOB.search(base)) and fnmatch.fnmatchcase(".env.example", base) and not any(
+        fnmatch.fnmatchcase(c, base) for c in _ENV_SENSIBLES)
 
 
 def _est_un_chemin_protege(token: str) -> bool:
@@ -301,12 +433,46 @@ def _est_un_chemin_protege(token: str) -> bool:
     parts = [seg for seg in p.split("/") if seg not in ("", ".")]
     if not parts:
         return False
-    # basename exact : bloque .env, ./.env, foo/.env — jamais .env.example
-    if parts[-1] == ".env":
+    # NTFS alternate data stream: `.env::$DATA` reads the same bytes as `.env`
+    base = parts[-1].split("::", 1)[0]
+    # `.env` and `.env.*` (settings.json denies Read(./.env.*)). DELIBERATE GAP: the hook is
+    # more permissive than settings.json on the value-less templates (`.env.example`,
+    # `.env.sample`...; existing contract: `git add .env.example`, `cat .env.example`), and
+    # on `.env.<x>.<code ext>` source files. Pending user decision on `.env.example`.
+    if base == ".env" or (base.startswith(".env.") and base not in _ENV_GABARITS
+                          and not base.endswith(_ENV_EXT_CODE)
+                          and not _glob_vers_exemple(base)):
         return True
     if "secrets" in parts:
         return True
+    if _GLOB.search(p) and _joker_chemin_protege(parts):
+        return True
     return p.endswith("config/credentials.json")
+
+
+# Commands that never read file CONTENT (listing, test, removal, directory change, print of
+# their own arguments): a protected path as their operand stays allowed, as before
+# (`ls .env`, `rm .env`, `git add .env.example`). EVERY other command is a potential reader
+# (`sed`, `awk`, `sort`, `base64`, `source`, `tar`, `diff`...): a closed list of readers
+# missed them (hooks review P2 F4 / dispatch-3).
+_NON_LECTEURS = frozenset({
+    "git", "ls", "dir", "gci", "get-childitem", "test", "[", "[[", "rm", "del", "erase",
+    "remove-item", "ri", "rmdir", "rd", "mkdir", "md", "touch", "cd", "pushd", "popd",
+    "set-location", "sl", "chmod", "chown", "echo", "printf", "write-output", "write-host",
+    "stat", "pwd", "which", "where", "get-item", "gi", "test-path",
+    # renaming/moving a file never reads its content (`mv .env.local .env.bak`)
+    "mv", "move", "move-item", "mi", "ren", "rename", "rename-item", "rni"})
+_MORCEAUX = re.compile(r"[()<>,;=]")
+
+
+def _morceaux_chemin(token: str) -> list:
+    """The token and its pieces split on shell/PowerShell syntax (`$(<.env)`,
+    `ReadAllText('.env')`), so a path embedded in an expression is seen."""
+    return [token, *[m for m in _MORCEAUX.split(token) if m]]
+
+
+def _cibles_protegees(tokens: list) -> list:
+    return [m for t in tokens for m in _morceaux_chemin(t) if _est_un_chemin_protege(m)]
 
 
 def _analysable(segment: str) -> bool:
@@ -328,6 +494,9 @@ def _assainir(cmd: str) -> str:
 _CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
 _ANSI_C = re.compile(r"(?<!\\)\$'((?:[^'\\]|\\.)*)'", re.DOTALL)
 _DEFAULT_EXPANSION = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-([^}]*)\}")
+# Story 28.57 (B14): expansions that are EMPTY in the shell tool (no positional parameter,
+# empty command substitution): `g$@it` is `git`.
+_EXPANSION_VIDE = re.compile(r"\$(?:[@*]|\{[@*]\}|\(\))")
 _SIMPLE_ESC = {"n": "\n", "t": "\t", "r": "\r", "\\": "\\", "'": "'", '"': '"', "a": "\a",
                "b": "\b", "e": "\x1b", "f": "\f", "v": "\v"}
 
@@ -365,6 +534,7 @@ def _normaliser(cmd: str) -> str:
     becomes its default word (`${X:---hard}`, `git ${X:-reset} --hard`). Conservative
     on purpose: a rewritten harmless text never forms a destructive command."""
     cmd = _CONTINUATION.sub(lambda m: m.group(1), cmd)
+    cmd = _EXPANSION_VIDE.sub("", cmd)
     cmd = _ANSI_C.sub(_ansi_c_litteral, cmd)
     for _ in range(3):  # nested defaults
         nouveau = _DEFAULT_EXPANSION.sub(lambda m: m.group(1), cmd)
@@ -476,6 +646,71 @@ def _developper_alias(seg: str, alias: dict) -> str:
 
 def _analyser(cmd: str, profondeur: int = 0, extraire: bool = True,
               sous_agent: bool = False):
+    raison = _analyser_une_passe(cmd, profondeur, extraire, sous_agent)
+    if raison or "`" not in cmd:
+        return raison
+    # Story 28.57 (P02): in PowerShell the backtick is the ESCAPE character (`g`it` runs
+    # `git`), in Bash it opens a substitution (analysed by the pass above). Second pass
+    # on the PowerShell reading; a harmless rewriting never forms a destructive command.
+    return _analyser_une_passe(cmd.replace("`", ""), profondeur, extraire, sous_agent)
+
+
+_BASE64_DECODE = re.compile(r"^-[a-zA-Z]*[dD]|^--d")
+_LECTEURS_DE_TUBE = frozenset({"sh", "bash", "zsh", "dash", "ksh", "powershell", "pwsh", "iex",
+                               "invoke-expression", "eval", "source"})
+
+
+def _segment_base64_decode(sg: str) -> bool:
+    """True when the segment is `base64` called with a decode flag (leading VAR=x skipped)."""
+    try:
+        toks = shlex.split(sg, posix=True)
+    except ValueError:
+        return False
+    j = 0
+    while j < len(toks) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[j]):
+        j += 1
+    if j >= len(toks) or _nom_binaire(toks[j]) != "base64":
+        return False
+    return any(_BASE64_DECODE.match(t) for t in toks[j + 1:])
+
+
+def _tube_atteint_un_lecteur(paires: list, k: int) -> bool:
+    """True when the pipe chain that starts at segment `k` reaches a shell or an evaluator."""
+    m = k
+    while m < len(paires) and paires[m][1] == "|":
+        m += 1
+        if m >= len(paires):
+            break
+        try:
+            suite = shlex.split(paires[m][0], posix=True)
+        except ValueError:
+            continue
+        n = 0
+        while n < len(suite) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", suite[n]):
+            n += 1
+        if n < len(suite) and _nom_binaire(suite[n]) in _LECTEURS_DE_TUBE:
+            return True
+    return False
+
+
+def _base64_vers_shell(paires: list):
+    """Story 28.57 (B09, class 2 motif (a)): `... | base64 -d | sh`. The decoded text goes to
+    a shell or an expression evaluator through the pipe: nothing lexical can read it, so the
+    pipeline itself is the refusal (arbitrage 2026-11-30, « reco a »)."""
+    for k, (sg, delim) in enumerate(paires):
+        if delim != "|" or not _segment_base64_decode(sg):
+            continue
+        if _tube_atteint_un_lecteur(paires, k):
+            return ("Un texte decode par base64 envoye a un shell ou a un evaluateur "
+                    "(`base64 -d | sh`) est bloque par un hook projet : ce que le shell "
+                    "execute ne figure pas dans la commande, aucune garde lexicale ne "
+                    "peut le lire. Ecrivez la commande en clair, ou confirmez avec "
+                    "l'utilisateur.")
+    return None
+
+
+def _analyser_une_passe(cmd: str, profondeur: int = 0, extraire: bool = True,
+                        sous_agent: bool = False):
     cmd = _normaliser(cmd)
     if profondeur == 0:
         _TRAVAIL[0] = 0
@@ -484,6 +719,7 @@ def _analyser(cmd: str, profondeur: int = 0, extraire: bool = True,
         _ENV_CMD.clear()
         _ENV_CMD.update(env_cmd)
         _OPAQUE[0] = opaque
+        _RELIEF_POSSIBLE[0] = not _CHANGE_DE_DEPOT.search(cmd)  # C4
     if extraire and profondeur < _MAX_DEPTH:
         _TRAVAIL[0] += len(cmd)
         if _TRAVAIL[0] > _MAX_TRAVAIL:   # total scanned text bounded: never hang
@@ -499,6 +735,9 @@ def _analyser(cmd: str, profondeur: int = 0, extraire: bool = True,
             return ("Trop de substitutions imbriquees pour une analyse bornee, et un motif "
                     "git destructif apparait dans le texte brut : refus prudent.")
     paires = _segments_delims(cmd)
+    raison = _base64_vers_shell(paires)
+    if raison:
+        return raison
     segs = [s for s, _ in paires]
     alias = _alias_git(segs)
     if alias:
@@ -566,7 +805,56 @@ def _blocked_reason(segment: str, profondeur: int = 0, sous_agent: bool = False)
             return ("Commande non analysable (guillemets ou antislash non apparies) : "
                     "analyse lexicale prudente du texte brut, " + raison)
         return None
-    return _blocked_reason_tokens(tokens, profondeur, sous_agent=sous_agent)
+    raison = _blocked_reason_tokens(tokens, profondeur, sous_agent=sous_agent)
+    # Not when the backslash only escapes a quote (`-m "say \"hi\" and git reset --hard"`):
+    # the non-posix reading would leave the message's quote and read it as commands.
+    if raison or "\\" not in segment or '\\"' in segment or "\\'" in segment:
+        return raison
+    # Story 28.57 (P12): posix shlex eats the backslashes of an UNQUOTED Windows path
+    # (`C:\Git\cmd\git.exe` -> `C:Gitcmdgit.exe`). Second reading, quotes stripped and
+    # backslashes kept, only when the first one found nothing.
+    brut = _tokens_windows(segment)
+    if brut and brut != tokens:
+        return _blocked_reason_tokens(brut, profondeur, sous_agent=sous_agent)
+    return None
+
+
+def _tokens_windows(segment: str):
+    try:
+        mots = shlex.split(segment, posix=False)
+    except ValueError:
+        return None
+    return [m[1:-1] if len(m) >= 2 and m[0] == m[-1] and m[0] in "'\"" else m for m in mots]
+
+
+_LITTERAL_IEX = re.compile(r"[$+\[]")   # backtick: a PowerShell escape, read by the backtick pass
+_BASE64_LITTERAL_NON = re.compile(r"[$%`]")
+_REFUS_PORTEUR = (
+    "{motif} est bloque par un hook projet : la commande executee n'est pas ecrite en clair "
+    "dans la ligne, aucune garde lexicale ne peut la lire (arbitrage du 2026-11-30, classe 2 "
+    "de la story 28.57). Ecrivez la commande en clair, ou confirmez avec l'utilisateur."
+)
+
+
+def _refus_porteur(tete: str, args: list):
+    """Story 28.57, class 2 option (a): refusal of PRINCIPLE of the carrier patterns whose
+    payload is computed. `iex` / `Invoke-Expression` is refused when its argument is not a
+    literal string (none: `x | iex` or `iex (...)`; or a variable, a concatenation, a
+    subexpression); a literal one is analysed as before. A `-EncodedCommand` (any prefix)
+    whose payload is a variable or has no payload is refused; a literal base64 is decoded
+    and judged on its content (a payload that is not base64 fails open, as before: it
+    cannot run)."""
+    if tete in ("iex", "invoke-expression"):
+        if not args or _LITTERAL_IEX.search(" ".join(args)):
+            return _REFUS_PORTEUR.format(motif="`iex` / `Invoke-Expression` sur une expression "
+                                               "non litterale")
+    elif tete in ("powershell", "pwsh"):
+        for i, a in enumerate(args):
+            if _flag_encode(a.lower()):
+                if i + 1 >= len(args) or _BASE64_LITTERAL_NON.search(args[i + 1]):
+                    return _REFUS_PORTEUR.format(motif="`-EncodedCommand` sans charge litterale")
+                break
+    return None
 
 
 def _blocked_reason_tokens(tokens: list, profondeur: int = 0, sous_agent: bool = False):
@@ -584,6 +872,10 @@ def _blocked_reason_tokens(tokens: list, profondeur: int = 0, sous_agent: bool =
         return None
     tete = _nom_binaire(tokens[start])
     apres_tete = tokens[start + 1 :]
+
+    raison = _refus_porteur(tete, apres_tete)
+    if raison:
+        return raison
 
     # 1. Indirection : la vraie commande est la CHARGE UTILE d'un argument
     #    (`iex '...'`, `powershell -Command '...'`, `-EncodedCommand <base64>`,
@@ -605,6 +897,12 @@ def _blocked_reason_tokens(tokens: list, profondeur: int = 0, sous_agent: bool =
                 return raison
         if profondeur >= _MAX_DEPTH:
             return None
+        if apres_tete:
+            # the operand AS TOKENS (story 28.57, P12): `& "C:\Program Files\Git\cmd\git.exe"
+            # push --force` keeps its quoted path whole; the text join below loses the quotes
+            raison = _blocked_reason_tokens(apres_tete, profondeur + 1, sous_agent=sous_agent)
+            if raison:
+                return raison
         for candidat in [*apres_tete, " ".join(apres_tete)]:
             raison = _analyser(candidat, profondeur + 1, sous_agent=sous_agent)
             if raison:
@@ -612,8 +910,12 @@ def _blocked_reason_tokens(tokens: list, profondeur: int = 0, sous_agent: bool =
         return None
 
     # 3. Lecture d'un chemin protege par un lecteur ou un interpreteur.
-    if tete in _READERS or tete in _INTERPRETERS:
-        vises = [t for t in apres_tete if _est_un_chemin_protege(t)]
+    lecteur_large = tete not in _NON_LECTEURS and tete not in _WRAPPERS
+    # a non-reader may still substitute a read: `echo $(<.env)`
+    subst = [t for t in apres_tete if "$(<" in t or "`<" in t]
+    if tete in _READERS or tete in _INTERPRETERS or lecteur_large or subst:
+        vises = _cibles_protegees(
+            [tokens[start], *apres_tete] if lecteur_large else apres_tete)
         if not vises and tete in _INTERPRETERS:
             # `python -c "print(open('.env').read())"` : le chemin est DANS la
             # charge utile, pas dans un argument a lui seul.
@@ -744,6 +1046,84 @@ def _est_un_chemin_du_depot(tok: str) -> bool:
         racine = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
         return os.path.exists(os.path.join(racine, tok)) or os.path.exists(tok)
     except Exception:
+        return False
+
+
+# --- C4 (2026-12-12) : `git checkout <chemin>` sur un chemin que git dit PROPRE -----------------
+# Le refus de principe visait le travail non commite ; sur un chemin propre il n'y en a pas, et
+# `git checkout CLAUDE.md` etait refuse pour rien. La garde interroge donc git (DEUX appels bornes,
+# `_lancement_borne` : sortie en fichiers, arbre tue a l'expiration) : le relachement ne vaut que si
+# `git status --porcelain -- <chemins>` est vide ET si `git ls-files -v` ne montre que `H` (un fichier
+# assume-unchanged ou skip-worktree cache sa modification a `status`). TOUT echec -- appel qui rate,
+# delai, sortie illisible, assistant absent -- garde le refus. Hors relachement : option globale
+# (`-C`, `-c`, `--git-dir`), `cd`/`pushd`/`Set-Location` ou GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE dans
+# le texte ou dans l'environnement, chemin non litteral (`$F`) : l'etat verifie ne serait pas celui
+# que la commande ecrase. NB : le lot s-stash-correctif (2026-11-05) avait retire tout sous-processus
+# de la garde ; celui-ci est borne, rare (seulement `checkout` d'un chemin existant) et fail-closed.
+_RELIEF_POSSIBLE: list = [False]   # fixe par _analyser_une_passe : rien dans le texte ne deplace git
+_DELAI_STATUT_S = 3.0              # par appel git (trois au plus)
+_CHANGE_DE_DEPOT = re.compile(
+    # `cd..` (no space) moves too: only `cd.name` / `cd.exe` (a file name) is not a move
+    r"(?i)(?<![\w.-])(?:cd|chdir|sl)(?![\w-]|\.(?!\.))"
+    r"|(?<![\w.-])(?:pushd|popd|push-location|pop-location|set-location)(?![\w.-])"
+    # `env -C dir git ...` / `env --chdir=dir git ...` (options and NAME=value may come first)
+    r"|(?<![\w.-])env(?![\w.-])(?:\s+(?:-[A-Za-z]+|\w+=\S*))*?\s+(?:-C|--chdir)(?![\w-])"
+    r"|--git-dir|--work-tree"
+    r"|(?<![\w])GIT_(?:DIR|WORK_TREE|INDEX_FILE|COMMON_DIR)(?![\w])")
+_VARS_DEPOT = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
+
+
+def _git_borne(args: list, racine: str):
+    """`git <args>` in `racine`, bounded. Raises on any failure (callers fail closed)."""
+    dossier = os.path.dirname(os.path.abspath(__file__))
+    if dossier not in sys.path:
+        sys.path.insert(0, dossier)
+    import _lancement_borne as lb  # noqa: PLC0415 - absent helper -> ImportError -> refusal kept
+    return lb.lancer_texte(["git", *args], delai=_DELAI_STATUT_S, cwd=racine)
+
+
+# Review 2026-12-13 (A1): `git status` can be BLIND to an edit on disk. `core.fsmonitor` (a hook that
+# answers « nothing changed ») and `core.untrackedCache` are switched OFF for the two questions, and a
+# lossy clean filter (`filter.<x>.clean` that drops part of the content) is refused as soon as one is
+# declared, except git-lfs (installed system-wide on most hosts; its pointer changes with the content).
+_NEUTRES = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]
+_RE_FILTRES = r"^filter\..+\.(clean|smudge|process)$"
+
+
+def _filtre_hors_lfs(sortie: str) -> bool:
+    """True when `git config --get-regexp` lists a filter driver other than git-lfs."""
+    for ligne in sortie.splitlines():
+        if not ligne.strip():
+            continue
+        cle = ligne.split(None, 1)[0].lower()
+        nom = cle[len("filter."):cle.rfind(".")] if cle.startswith("filter.") else ""
+        if nom != "lfs":
+            return True
+    return False
+
+
+def _chemins_propres(chemins: list) -> bool:
+    """True only when git itself certifies that every path is clean and plainly tracked."""
+    if not chemins or not _RELIEF_POSSIBLE[0] or any(v in os.environ for v in _VARS_DEPOT):
+        return False
+    if any(_non_litteral(t) for t in chemins):
+        return False
+    try:
+        racine = _CWD[0] or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+        cfg = _git_borne(["config", "--get-regexp", _RE_FILTRES], racine)
+        if cfg.returncode not in (0, 1) or (cfg.returncode == 0 and _filtre_hors_lfs(cfg.stdout)):
+            return False
+        st = _git_borne([*_NEUTRES, "--no-optional-locks", "status", "--porcelain", "--", *chemins],
+                        racine)
+        if st.returncode != 0 or st.stdout.strip():
+            return False
+        ls = _git_borne([*_NEUTRES, "ls-files", "-v", "--", *chemins], racine)
+        if ls.returncode != 0:
+            return False
+        # `all([])` is true: a path git lists nowhere (ignored, untracked, absent) is NOT certified
+        lignes = [ligne for ligne in ls.stdout.splitlines() if ligne.strip()]
+        return bool(lignes) and all(ligne.startswith("H ") for ligne in lignes)
+    except Exception:  # noqa: BLE001 - timeout, spawn refused, bad bytes, missing helper: refuse
         return False
 
 
@@ -1539,6 +1919,14 @@ _MOT_STASH = re.compile(r"(?i)(?<![\w-])stash(?![\w-])")
 _TETES_INTERPRETE = _INTERPRETERS | _SHELL_RUNNERS | {"iex", "invoke-expression"}
 
 
+# C5 (2026-12-12) : un sous-agent qui veut seulement ÉCRIRE « git stash » (un brief : « ne jamais
+# lancer git stash ») se heurtait à ce refus sans savoir quelle voie passe. La garde ne change pas ;
+# le message nomme les voies qui passent (mesuré en production : `cat > f <<'EOF'` passe).
+_VOIES_QUI_PASSENT = (
+    " Si vous voulez seulement ECRIRE ce texte (un brief, une note) sans l'executer : l'outil "
+    "Write, ou `cat > fichier <<'EOF' ... EOF` (le corps d'un heredoc est une donnee) passent.")
+
+
 def _interpreteur_en_tete(cmd_brut: str) -> bool:
     """4: an interpreter (or shell runner, or iex) in COMMAND position of some segment
     -- not quoted inside a git argument (`git commit -m "py -c stash"` used to be a
@@ -1579,7 +1967,8 @@ def _interpreteur_stash(cmd_brut: str):
     # are removed first: they are decoded by the main analysis and stay allowed.
     texte = re.sub(r"(?i)(?<![\w-])git\s+stash\s+(?:list|show)\b", " ", cmd_brut)
     if _MOT_GIT.search(texte) and _MOT_STASH.search(texte):
-        return _REFUS_CALCULE.format(detail="chaine executee par un interpreteur")
+        return (_REFUS_CALCULE.format(detail="chaine executee par un interpreteur")
+                + _VOIES_QUI_PASSENT)
     return None
 
 
@@ -1590,6 +1979,7 @@ def _blocked_worktree(tokens_apres_git: list, rest: list, sous_agent: bool = Fal
     sous_commande = rest[idx]
     args = tokens_apres_git[idx + 1 :]  # tokens ORIGINAUX (casse preservee), apres la sous-commande
     bas = rest[idx + 1 :]               # memes tokens, en minuscules
+    sans_option_globale = idx == 0      # C4 : `-C`, `-c`, `--git-dir`... deplacent ce que git voit
 
     if sous_commande == "config" and sous_agent and _config_ecrit_un_alias(bas):
         return _REFUS_CALCULE.format(detail="`git config` ecrit un alias")
@@ -1609,24 +1999,28 @@ def _blocked_worktree(tokens_apres_git: list, rest: list, sous_agent: bool = Fal
             )
         # `git checkout … -- <chemin>` : tout ce qui suit `--` est un chemin, la
         # forme la plus explicite et la plus destructive.
+        # C4 (2026-12-12) : un chemin que git dit PROPRE n'a rien de non commité à perdre.
         if "--" in bas:
             i = bas.index("--")
             if args[i + 1 :]:
+                if sans_option_globale and _chemins_propres(args[i + 1 :]):
+                    return None
                 return (
                     "git checkout -- <chemin> est bloqué par un hook projet : il ÉCRASE "
                     "les modifications non commitées du fichier, sans copie de secours. "
-                    + _ALTERNATIVE
+                    "(Un chemin que `git status --porcelain` dit propre passe ; ici git n'a pas "
+                    "pu le certifier.) " + _ALTERNATIVE
                 )
         if any(t in _CREATION_DE_BRANCHE for t in bas):
             return None  # création/bascule de branche : rien de l'arbre n'est perdu
-        for t in args:
-            if not t.startswith("-") and _est_un_chemin_du_depot(t):
-                return (
-                    f"git checkout <chemin> est bloqué par un hook projet : `{t}` existe "
-                    "sur le disque, ses modifications non commitées seraient écrasées. "
-                    "Pour changer de branche, le nom ne doit pas être celui d'un fichier "
-                    "existant. " + _ALTERNATIVE
-                )
+        chemins = [t for t in args if not t.startswith("-") and _est_un_chemin_du_depot(t)]
+        if chemins and not (sans_option_globale and _chemins_propres(chemins)):
+            return (
+                f"git checkout <chemin> est bloqué par un hook projet : `{chemins[0]}` existe "
+                "sur le disque, ses modifications non commitées seraient écrasées. "
+                "Pour changer de branche, le nom ne doit pas être celui d'un fichier "
+                "existant. " + _ALTERNATIVE
+            )
         return None
 
     if sous_commande == "switch":

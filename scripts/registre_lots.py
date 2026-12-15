@@ -36,10 +36,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from indicateur_iterations import classer  # noqa: E402  (reuse, never copy)
+
 # story 21.7: the single comparability rule lives in gravite.py (exported with the GMAH engine,
 # so present in every fleet target); gravite.py never imports scripts/.
 sys.path.insert(0, str(ROOT / ".claude" / "orchestration"))
-from gravite import SEUIL_LOTS_COMPARABLES, compter_lots_comparables, lot_comparable  # noqa: E402,F401
+from gravite import (  # noqa: E402,F401
+    SEUIL_LOTS_COMPARABLES,
+    compter_lots_comparables,
+    lot_comparable,
+)
 
 _NB_CHAMPS_MIN = 5
 _PARENTS_FUSION = 2  # a merge commit has two parents
@@ -258,21 +263,39 @@ def construire(root, depart, usage):
 
 def lire_registre(chemin):
     """Rows already registered (corrupt lines are ignored, never rewritten)."""
+    # Story 12.4 (AC12.4.3): hostile input. Oversized line, NUL, integer of more than
+    # _MAX_CHIFFRES digits, NaN/Infinity: line skipped. Non UTF-8 file: typed RegistreErreur.
     lignes = []
     try:
         with open(chemin, encoding="utf-8") as fh:
             for ligne in fh:
+                if len(ligne) > _MAX_LIGNE or "\x00" in ligne:
+                    continue
                 try:
-                    obj = json.loads(ligne)
-                except ValueError:
+                    obj = json.loads(ligne, parse_int=_entier_borne, parse_constant=_refus)
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(obj, dict) and "sha" in obj:
                     lignes.append(obj)
     except FileNotFoundError:
         pass
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise RegistreErreur(f"cannot read {chemin}: {exc}") from exc
     return lignes
+
+
+_MAX_LIGNE = 64 * 1024
+_MAX_CHIFFRES = 18
+
+
+def _entier_borne(txt):
+    if len(txt.lstrip("-")) > _MAX_CHIFFRES:
+        raise ValueError("integer out of bounds")
+    return int(txt)
+
+
+def _refus(nom):
+    raise ValueError(f"non-JSON constant {nom}")
 
 
 def ajouter(chemin, nouvelles):

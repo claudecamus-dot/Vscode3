@@ -1,18 +1,30 @@
 """Detecteur LECTURE SEULE : actions agentiques repetees -> « candidates a un script 0 token ».
 
-Decision utilisateur du 2026-10-24 (N=3) : une meme action vue dans >= 3 sessions
-DISTINCTES sur 30 jours est seulement MARQUEE candidate. Creer le script reste un
+Decision utilisateur du 2026-11-26 (remplace N=3 sessions du 2026-10-24) : une meme action
+vue >= N_OCCURRENCES (10) fois sur 30 jours ET dans >= N_SESSIONS_MIN (2) sessions
+DISTINCTES est seulement MARQUEE candidate. Creer le script reste un
 arbitrage (R4) : ce module ne cree, n'ecrit ni ne lance rien.
 
 Source : usage.jsonl (etage 1), lu par la FIN (bornee). Seules les invocations Agent/Skill
 y sont journalisees ; les commandes Bash viennent de la source 2 ci-dessous.
 Signature = outil | type d'agent ou skill | 3 premiers mots utiles de la description,
 chiffres/ids/chemins retires. Exclus : git/ls/cat/grep nus, scripts deja versionnes,
-reprises (retry), et les boucles (comptees par session distincte, pas par appel).
+et reprises (retry). Chaque appel compte une occurrence ; une boucle confinee a UNE
+session n'est jamais candidate (seuil de 2 sessions distinctes).
 Aucun hook : appele par point_du_jour (fail-open).
 Source 2 (gmah-collecte-flotte) : ../orchestration/gravite/collecte.jsonl, signatures Bash
-deja normalisees par le hook gmah_collecte (jamais de commande brute), meme regle N=3.
+deja normalisees par le hook gmah_collecte (jamais de commande brute), meme regle.
 Chaque source est optionnelle : absente ou illisible, elle ne contribue rien.
+
+CAUSE DU SILENCE (story 26.5, mesure du 2026-11-26 sur le hub, AVANT la regle actuelle) :
+`candidats` rendait une liste vide parce que l'ancienne regle N=3 sessions distinctes
+n'etait pas atteinte, pas par un bogue. Sur 30 jours, usage.jsonl ne porte que 5 sessions distinctes (1451 invocations
+Agent/Skill lues dans la borne de 1,5 Mo) : le travail tient dans quelques sessions
+longues, et les signatures les plus repetees (« t review voice », 19 fois) n'y couvrent
+que 2 sessions. La source 2 (collecte.jsonl) est absente sur le hub : elle n'apporte
+rien. Le detecteur reste correct (cas connu verrouille par
+tests/test_petits_correctifs_s265.py). D'ou la decision du 2026-11-26 : >= 10 occurrences
+dans >= 2 sessions distinctes ; ce cas mesure (19 fois, 2 sessions) est desormais candidat.
 """
 import datetime as dt
 import json
@@ -20,7 +32,8 @@ import os
 import re
 import unicodedata
 
-N_SESSIONS = 3
+N_OCCURRENCES = 10
+N_SESSIONS_MIN = 2
 FENETRE_JOURS = 30
 OCTETS_LUS = 1_500_000
 _NUS = {"git", "ls", "cat", "grep", "dir", "echo", "head", "tail", "pwd"}
@@ -86,9 +99,10 @@ def _evenements_collecte(repertoire):
             yield e
 
 
-def candidats(repertoire, maintenant=None, n=N_SESSIONS, fenetre_jours=FENETRE_JOURS,
-              scripts_connus=None):
-    """Liste triee [{signature, sessions, exemple}] des actions vues dans >= n sessions."""
+def candidats(repertoire, maintenant=None, n_occurrences=N_OCCURRENCES,
+              n_sessions=N_SESSIONS_MIN, fenetre_jours=FENETRE_JOURS, scripts_connus=None):
+    """Liste triee [{signature, occurrences, sessions, exemple}] des actions vues
+    >= n_occurrences fois ET dans >= n_sessions sessions distinctes."""
     maintenant = maintenant or dt.datetime.now(dt.UTC)
     debut = maintenant - dt.timedelta(days=fenetre_jours)
     connus = {_ascii(s) for s in (scripts_connus or ())}
@@ -108,10 +122,12 @@ def candidats(repertoire, maintenant=None, n=N_SESSIONS, fenetre_jours=FENETRE_J
         if sig is None or connus.intersection(sig[1]):
             continue
         exemple = e.get("description") or e.get("bash_signature")
-        vues.setdefault(sig[0], (set(), exemple))[0].add(e["session_id"])
-    out = [{"signature": s, "sessions": len(v[0]), "exemple": v[1]}
-           for s, v in vues.items() if len(v[0]) >= n]
-    return sorted(out, key=lambda c: (-c["sessions"], c["signature"]))
+        v = vues.setdefault(sig[0], [set(), 0, exemple])
+        v[0].add(e["session_id"])
+        v[1] += 1
+    out = [{"signature": s, "occurrences": v[1], "sessions": len(v[0]), "exemple": v[2]}
+           for s, v in vues.items() if v[1] >= n_occurrences and len(v[0]) >= n_sessions]
+    return sorted(out, key=lambda c: (-c["occurrences"], -c["sessions"], c["signature"]))
 
 
 def scripts_versionnes(racine):
@@ -129,7 +145,7 @@ def ligne_candidats(repertoire, maintenant=None, scripts_connus=None):
         c = candidats(repertoire, maintenant=maintenant, scripts_connus=scripts_connus)
         if not c:
             return None
-        noms = ", ".join(f"{x['exemple']!s:.40} ({x['sessions']} sessions)" for x in c[:2])
+        noms = ", ".join(f"{x['exemple']!s:.40} ({x['occurrences']} fois, {x['sessions']} sessions)" for x in c[:2])
         return _ascii(f"{len(c)} action(s) agentique(s) repetee(s) : candidate(s) a un script "
                       f"0 token -- {noms} -- creation = votre arbitrage (jamais automatique)")
     except Exception:  # noqa: BLE001

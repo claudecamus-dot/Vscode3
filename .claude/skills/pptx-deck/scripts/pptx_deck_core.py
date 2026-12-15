@@ -629,7 +629,7 @@ def empreintes_slides(prs):
     sortie = {}
     for sl in prs.slides:
         emp = repr(sorted(_empreinte(sl).items())) + etree.tostring(sl.shapes._spTree).decode("utf8")
-        sortie[sl.slide_id] = (hashlib.md5(emp.encode("utf8")).hexdigest(), len(sl.shapes))
+        sortie[sl.slide_id] = (hashlib.md5(emp.encode("utf8"), usedforsecurity=False).hexdigest(), len(sl.shapes))
     return sortie
 
 
