@@ -31,6 +31,20 @@ MOTIF_MIN = 10  # longueur minimale de la demande qui justifie un forcage
 SKILL_VERIFY = os.path.join(deck_base.RACINE, ".claude", "skills", "pptx-verify", "scripts")
 
 
+def controle_avertissement(sortie):
+    """Controle sans jeton `controle_deck` en mode AVERTISSEMENT sur le .pptx ecrit ; renvoie une ligne de resume. Fail-open : n'echoue jamais et ne change ni le deck ni le code de sortie."""
+    try:
+        if SKILL_VERIFY not in sys.path:
+            sys.path.append(SKILL_VERIFY)
+        from controle_deck import controler_deck
+        r = controler_deck(sortie, avertir=True)
+        return f"{len(r['bloquants'])} bloquant(s), {len(r['avertissements'])} avertissement(s) (mode avertissement, rien n'est refuse)"
+    except ImportError:
+        return "non evalue (controle_deck absent du kit)"
+    except Exception as e:  # noqa: BLE001 - le livrable est deja ecrit : un controle qui echoue ne le retire pas
+        return f"non evalue ({type(e).__name__}: {e})"
+
+
 def _core():
     return deck_base.core()
 
@@ -155,6 +169,7 @@ def executer(argv=None):
     apres_prs = core._ouvrir(sortie)
     controles = [("integrite (skill, par le core)", "OK"), ("integrite (projet)", "OK"),
                  ("garde_rendu", f"{defauts_apres} defaut(s) (base : {defauts_avant} ; geometrie/debordement, rendu reel non verifie)"),
+                 ("controle_deck", controle_avertissement(sortie)),
                  ("lint_charte", "non evalue (aucune charte tokens.json dans ce projet)"),
                  ("balises [À …]", f"{deck_garde.compter_balises(avant_prs)} -> {deck_garde.compter_balises(apres_prs)}")]
     rang = {sl.slide_id: i for i, sl in enumerate(apres_prs.slides, 1)}

@@ -178,3 +178,17 @@ def test_rendre_prefere_powerpoint_com(monkeypatch, tmp_path):
     faux.rendre = lambda sortie, rangs, dossier: [f"{dossier}/slide_{r:02d}.png" for r in rangs]
     monkeypatch.setitem(sys.modules, "rendu_com", faux)
     assert deck._rendre("x.pptx", [2, 5], "d") == ["d/slide_02.png", "d/slide_05.png"]
+
+
+# --- controle_deck en mode avertissement (fail-open) -----------------------------------------------------------------------------------------------------
+
+def test_controle_avertissement_renvoie_un_resume_sur_mini_deck(tmp_path):
+    ligne = deck.controle_avertissement(_mini_deck(tmp_path / "d.pptx"))
+    assert "bloquant(s)" in ligne and "avertissement(s)" in ligne
+
+
+def test_controle_avertissement_fail_open_si_controle_deck_absent(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, "controle_deck", None)  # import -> ImportError
+    assert deck.controle_avertissement(_mini_deck(tmp_path / "d.pptx")).startswith("non evalue")
+    monkeypatch.setitem(sys.modules, "controle_deck", type(sys)("controle_deck"))  # module sans controler_deck
+    assert deck.controle_avertissement(str(tmp_path / "absent.pptx")).startswith("non evalue")
