@@ -50,3 +50,10 @@
 {"ts": "2026-11-05T15:59:24+00:00", "nom": "git.exe", "age_min": 35, "pid": 19296, "resultat": "arrete", "sous_cmd": "ls-files", "parent": "mort"}
 {"ts": "2026-11-18T09:09:36+00:00", "nom": "git.exe", "age_min": 38, "pid": 46340, "resultat": "arrete", "sous_cmd": "diff", "parent": "mort"}
 {"ts": "2026-11-18T10:09:33+00:00", "nom": "python.exe", "age_min": 36, "pid": 43768, "resultat": "arrete"}
+{"ts": "2026-12-02T11:10:44+00:00", "nom": "git.exe", "age_min": 33, "pid": 31556, "resultat": "arrete", "sous_cmd": "log", "parent": "mort"}
+{"ts": "2026-12-02T16:23:53+00:00", "nom": "git.exe", "age_min": 31, "pid": 41556, "resultat": "arrete", "sous_cmd": "config", "parent": "mort"}
+{"ts": "2026-12-03T10:18:28+00:00", "nom": "python.exe", "age_min": 33, "pid": 32980, "resultat": "arrete"}
+{"ts": "2026-12-03T11:29:54+00:00", "nom": "git.exe", "age_min": 37, "pid": 39080, "resultat": "arrete", "sous_cmd": "status", "parent": "mort"}
+{"ts": "2026-12-03T11:29:57+00:00", "nom": "git.exe", "age_min": 35, "pid": 40096, "resultat": "arrete", "sous_cmd": "log", "parent": "mort"}
+{"ts": "2026-12-03T14:23:39+00:00", "nom": "git.exe", "age_min": 31, "pid": 19280, "resultat": "arrete", "sous_cmd": "cat-file", "parent": "mort"}
+{"ts": "2026-12-15T23:16:19+00:00", "nom": "python.exe", "age_min": 37, "pid": 29200, "resultat": "arrete"}
