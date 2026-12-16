@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_dispatch_pretooluse.py\" guard_destructive_git.py warn_verif_before_commit.py guard_service.py temoin_stash_sous_agent.py warn_commit_sans_ref.py",
+            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_dispatch_pretooluse.py\" guard_destructive_git.py warn_verif_before_commit.py guard_service.py temoin_stash_sous_agent.py warn_commit_sans_ref.py guard_hygiene_machine.py",
             "timeout": 130,
             "statusMessage": "Gardes shell (dispatcher, un seul processus)..."
           }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_dispatch_pretooluse.py\" guard_rapport_donnee.py guard_perimetres_actifs.py",
+            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_dispatch_pretooluse.py\" guard_rapport_donnee.py guard_perimetres_actifs.py guard_plafond_agents.py",
             "timeout": 130,
             "statusMessage": "Rapport-donnee, perimetres actifs..."
           }
@@ -248,5 +248,6 @@
       "Bash(node -c *)",
       "Bash(npm test*)"
     ]
-  }
+  },
+  "autoCompactWindow": 250000
 }
