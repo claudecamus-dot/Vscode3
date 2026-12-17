@@ -40,6 +40,23 @@ bytes (no PDF-reading dependency) and assert it equals the exported slide count 
 this catches a `.pptx` that python-pptx parses without error but that no engine
 would actually open cleanly (repris de VSCode1/export/ppt-toolkit.md §6, 2026-09-02).
 
+## Step 1pre — One-line content + form control from a generator (0 token)
+
+```bash
+py .claude/skills/pptx-verify/scripts/controle_deck.py deck.pptx [--baseline b.json] [--strict] [--avertir] [--json [out.json]]
+```
+```python
+sys.path.insert(0, ".claude/skills/pptx-verify/scripts")   # at the end of generation
+from controle_deck import controler_deck                   # controler_deck(chemin, baseline=None, strict=False, avertir=False) -> dict
+r = controler_deck("deck.pptx"); sys.exit(r["code"])       # r: bloquants / avertissements / infos / densite / integrite / non_couvert
+```
+Chains slide_lint on the extracted text (FOND) with forme_check + densite_deck + integrite_pptx (FORME).
+Exit 0 ok, 1 blocking finding (any fond finding after baseline, integrity problem, objective form defects
+HORS_SLIDE / IMAGE_DEFORMEE / SLIDE_VIDE / PLACEHOLDER_VIDE / CORPS_VIDE / GABARIT_RESIDUEL / MARQUEUR_DE_TRAVAIL;
+with `--strict` every form warning), 2 usage error. `--avertir` lists everything but exits 0 (introduction mode; pair
+with `--baseline`, then harden). **It does NOT cover the real render**: Step 2 (render + read the images) stays
+mandatory and the output says so. Needs the sibling `slide-text-polish` skill (same `.claude/skills/`).
+
 ## Step 1bis — Form check (warning only, 0 token)
 
 ```bash
